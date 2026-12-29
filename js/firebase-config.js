@@ -28,12 +28,13 @@
    ============================================================ */
 
 const FIREBASE_CONFIG = {
-  apiKey: "PASTE_API_KEY",
-  authDomain: "PASTE_PROJECT.firebaseapp.com",
-  projectId: "PASTE_PROJECT",
-  storageBucket: "PASTE_PROJECT.firebasestorage.app",
-  messagingSenderId: "PASTE_SENDER_ID",
-  appId: "PASTE_APP_ID"
+  apiKey: "AIzaSyDQeUJLvQg-mN9Czml3dAIF6L37ngp2MmU",
+  authDomain: "clinicdesk-in.firebaseapp.com",
+  projectId: "clinicdesk-in",
+  storageBucket: "clinicdesk-in.firebasestorage.app",
+  messagingSenderId: "391407959638",
+  appId: "1:391407959638:web:a9246d033854fb673bc5f7",
+  measurementId: "G-H6Y795WRP6"
 };
 
 const ADMIN_EMAIL = "pvtdivyansh9@gmail.com";

@@ -1,0 +1,35 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAdmin() {
+      return request.auth != null
+        && request.auth.token.email == 'pvtdivyansh9@gmail.com';
+    }
+    // Patients: public booking link may create a patient record
+    // (name + phone + Patient ID only). Only staff can read/update.
+    match /patients/{id} {
+      allow create: if request.resource.data.keys().hasOnly(
+        ['id', 'code', 'name', 'phone', 'createdAt']);
+      allow read, update, delete: if isAdmin();
+    }
+    // Appointments: public booking link may create one booking.
+    // Slot-conflict is checked client-side before creating;
+    // only staff can read the list or change status/fees/notes.
+    match /appointments/{id} {
+      allow create: if request.resource.data.status == 'Booked'
+        && request.resource.data.keys().hasOnly(
+          ['id', 'patientId', 'patientCode', 'name', 'phone', 'service',
+           'date', 'time', 'token', 'status', 'source', 'fee', 'paid',
+           'note', 'followUp', 'createdAt']);
+      allow read, update, delete: if isAdmin();
+    }
+    // Settings: staff PIN + fee. Public read is needed so the
+    // entry screen knows a PIN is set; only admin can write.
+    // NOTE: the PIN is a convenience gate for staff screens,
+    // real security is the Firebase admin login above.
+    match /settings/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+  }
+}

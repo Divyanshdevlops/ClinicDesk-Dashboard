@@ -5,24 +5,66 @@ service cloud.firestore {
       return request.auth != null
         && request.auth.token.email == 'pvtdivyansh9@gmail.com';
     }
-    // Patients: public booking link may create a patient record
-    // (name + phone + Patient ID only). Only staff can read/update.
+
+    // Patients: the public booking link may CREATE a patient record and
+    // GET its own single record (deterministic id p_<10-digit mobile>,
+    // so a returning patient keeps the same Patient ID). Listing all
+    // patients, updating or deleting is staff-only.
+    // NOTE: single-doc get means someone who knows/guesses a mobile
+    // number can read that patient's name + Patient ID. No visit,
+    // fee or note data lives here. Listing stays blocked.
     match /patients/{id} {
+      allow get: if true;
       allow create: if request.resource.data.keys().hasOnly(
-        ['id', 'code', 'name', 'phone', 'createdAt']);
-      allow read, update, delete: if isAdmin();
+          ['id', 'code', 'name', 'phone', 'createdAt'])
+        && request.resource.data.id == id
+        && id == 'p_' + request.resource.data.phone
+        && request.resource.data.code.matches('CL-[0-9]+');
+      allow list, update, delete: if isAdmin();
     }
+
     // Appointments: public booking link may create one booking.
-    // Slot-conflict is checked client-side before creating;
-    // only staff can read the list or change status/fees/notes.
+    // Reading the list or changing status/fees/notes is staff-only.
     match /appointments/{id} {
       allow create: if request.resource.data.status == 'Booked'
         && request.resource.data.keys().hasOnly(
           ['id', 'patientId', 'patientCode', 'name', 'phone', 'service',
            'date', 'time', 'token', 'status', 'source', 'fee', 'paid',
-           'note', 'followUp', 'createdAt']);
+           'note', 'followUp', 'createdAt'])
+        && request.resource.data.id == id
+        && request.resource.data.patientId == 'p_' + request.resource.data.phone
+        && request.resource.data.source in ['booking-link', 'reception'];
       allow read, update, delete: if isAdmin();
     }
+
+    // Slots: public availability markers only (date, time, appointment
+    // id — no patient data). Anyone may read them to see booked times
+    // and create one when booking; only staff can change/remove them
+    // (cancelling an appointment deletes its slot).
+    match /slots/{id} {
+      allow read: if true;
+      allow create: if request.resource.data.keys().hasOnly(
+          ['date', 'time', 'appointmentId'])
+        && id == request.resource.data.date + '_' + request.resource.data.time;
+      allow update, delete: if isAdmin();
+    }
+
+    // Counters: counters/patient.next is the next Patient ID number.
+    // Public may read it and increment it by exactly 1 when a new
+    // patient books (or create it as next=2 when issuing CL-001).
+    match /counters/{id} {
+      allow read: if true;
+      allow create: if isAdmin()
+        || (id == 'patient'
+          && request.resource.data.keys().hasOnly(['next'])
+          && request.resource.data.next == 2);
+      allow update: if isAdmin()
+        || (id == 'patient'
+          && request.resource.data.keys().hasOnly(['next'])
+          && request.resource.data.next == resource.data.next + 1);
+      allow delete: if isAdmin();
+    }
+
     // Settings: staff PIN + fee. Public read is needed so the
     // entry screen knows a PIN is set; only admin can write.
     // NOTE: the PIN is a convenience gate for staff screens,

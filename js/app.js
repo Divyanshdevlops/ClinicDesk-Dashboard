@@ -54,6 +54,21 @@
   }
   const closeModal = () => { $("#modalRoot").innerHTML = ""; };
 
+  /* ---------- Skeleton placeholders ---------- */
+  const skeletonSlots = () => '<div class="skel-slots" aria-hidden="true">' +
+    Array.from({ length: 8 }, () => '<div class="skeleton"></div>').join("") + "</div>" +
+    '<p class="small muted">Loading available times…</p>';
+  const skeletonList = (rows) => '<div aria-hidden="true">' +
+    Array.from({ length: rows || 4 }, () =>
+      '<div class="skel-row"><div class="skeleton"></div><div class="skel-lines">' +
+      '<div class="skeleton skel-line"></div><div class="skeleton skel-line short"></div></div></div>').join("") + "</div>";
+  const skeletonDashboard = () =>
+    '<div class="skeleton skel-title" aria-hidden="true"></div>' +
+    '<div class="skel-cards" aria-hidden="true">' +
+    Array.from({ length: 3 }, () => '<div class="skeleton"></div>').join("") + "</div>" +
+    '<section class="card">' + skeletonList(5) + "</section>" +
+    '<p class="small muted">Loading dashboard…</p>';
+
   /* ---------- WhatsApp: ONE shared tab + double-click guard ---------- */
   let lastWaClick = 0;
   function waLink(phone, text) {
@@ -136,11 +151,15 @@
   let authed = sessionStorage.getItem("cc_staff") === "1";
   let role = sessionStorage.getItem("cc_role") || "reception";
   let listDate = todayStr();
+  let dataLoading = false;
 
   async function refresh() {
-    patients = await DB.list("patients");
-    appointments = await DB.list("appointments");
-    appointments.sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
+    dataLoading = true;
+    try {
+      patients = await DB.list("patients");
+      appointments = await DB.list("appointments");
+      appointments.sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
+    } finally { dataLoading = false; }
   }
   const patientById = (id) => patients.find((p) => p.id === id);
   const patientByPhone = (phone) => patients.find((p) => String(p.phone).replace(/\D/g, "").slice(-10) === String(phone).replace(/\D/g, "").slice(-10));
@@ -150,22 +169,154 @@
     return "CL-" + String(max + 1).padStart(3, "0");
   }
   const bookedTimes = (date) => appointments.filter((a) => a.date === date && a.status !== "Cancelled").map((a) => a.time);
+  const phone10 = (phone) => String(phone || "").replace(/\D/g, "").slice(-10);
+  // Deterministic patient doc id: lets the public booking link reuse the
+  // same Patient ID for a returning mobile without listing patients.
+  const patientDocId = (phone) => "p_" + phone10(phone);
+  const slotDocId = (date, time) => date + "_" + time;
+  const tokenFor = (date, time) => slotsFor(date).indexOf(time) + 1;
+  const codeFor = (n) => "CL-" + String(n).padStart(3, "0");
+  const maxPatientCodeNum = () => patients.reduce((m, p) => {
+    const x = /CL-(\d+)/.exec(p.code || ""); return x ? Math.max(m, +x[1]) : m;
+  }, 0);
 
-  async function createBooking({ name, phone, service, date, time, source }) {
+  // Public availability: read ONLY the slots collection (date/time +
+  // appointment id, no patient data). Never lists patients/appointments.
+  async function publicBookedTimes(date) {
+    if (FIREBASE_MODE) {
+      const snap = await withTimeout(fbDb.collection("slots").where("date", "==", date).get());
+      return snap.docs.map((d) => d.data().time);
+    }
+    await refresh();
+    return bookedTimes(date);
+  }
+
+  // Staff-only housekeeping after login: keep counters/patient ahead of
+  // existing Patient IDs and backfill slot docs for bookings made before
+  // the slots collection existed, so the public link blocks them too.
+  let syncPromise = null;
+  function syncPublicBookingData() {
+    if (!FIREBASE_MODE || !fbAuth.currentUser) return Promise.resolve();
+    if (syncPromise) return syncPromise;
+    syncPromise = (async () => {
+      const counterRef = fbDb.collection("counters").doc("patient");
+      const counter = await withTimeout(counterRef.get());
+      const desired = maxPatientCodeNum() + 1;
+      if (!counter.exists) await withTimeout(counterRef.set({ next: desired }));
+      else if ((counter.data().next || 0) < desired) await withTimeout(counterRef.set({ next: desired }));
+      for (const a of appointments) {
+        if (a.date < todayStr() || a.status === "Cancelled") continue;
+        const ref = fbDb.collection("slots").doc(slotDocId(a.date, a.time));
+        const slot = await withTimeout(ref.get());
+        if (!slot.exists) await withTimeout(ref.set({ date: a.date, time: a.time, appointmentId: a.id }));
+      }
+    })().catch(() => {}).finally(() => { syncPromise = null; });
+    return syncPromise;
+  }
+
+  function bookingRecords({ name, phone, service, date, time, source }, patient, apptId) {
+    return {
+      id: apptId, patientId: patient.id, patientCode: patient.code,
+      name: name.trim(), phone: phone10(phone), service, date, time,
+      token: tokenFor(date, time), status: "Booked", source: source || "reception",
+      fee: settings.consultationFee ? Number(settings.consultationFee) : "",
+      paid: 0, note: "", followUp: ""
+    };
+  }
+
+  // Public booking-link flow (unauthenticated). One transaction reads the
+  // slot, the caller's own patient doc and the counter, then creates the
+  // slot + patient (if new) + appointment. No list/read of other patients.
+  async function publicCreateBooking(input) {
+    const { name, phone, date, time } = input;
+    const apptId = uid();
+    const patientRef = fbDb.collection("patients").doc(patientDocId(phone));
+    const slotRef = fbDb.collection("slots").doc(slotDocId(date, time));
+    const counterRef = fbDb.collection("counters").doc("patient");
+    const apptRef = fbDb.collection("appointments").doc(apptId);
+    let result;
+    await withTimeout(fbDb.runTransaction(async (tx) => {
+      const slot = await tx.get(slotRef);
+      if (slot.exists) throw new Error("That slot was just booked. Please choose another time.");
+      const patientSnap = await tx.get(patientRef);
+      const counterSnap = await tx.get(counterRef);
+      let patient, isNew = false;
+      if (patientSnap.exists) {
+        patient = Object.assign({ id: patientSnap.id }, patientSnap.data());
+      } else {
+        const codeNum = counterSnap.exists ? counterSnap.data().next : 1;
+        patient = { id: patientDocId(phone), code: codeFor(codeNum), name: name.trim(), phone: phone10(phone) };
+        if (counterSnap.exists) tx.update(counterRef, { next: codeNum + 1 });
+        else tx.set(counterRef, { next: 2 });
+        tx.set(patientRef, Object.assign({}, patient, { createdAt: new Date().toISOString() }));
+        isNew = true;
+      }
+      const appt = bookingRecords(input, patient, apptId);
+      tx.set(apptRef, Object.assign({}, appt, { createdAt: new Date().toISOString() }));
+      tx.set(slotRef, { date, time, appointmentId: apptId });
+      result = { patient, appt, isNew };
+    }));
+    return result;
+  }
+
+  // Staff booking in Firebase mode: same slot/patient/counter writes in
+  // one transaction, reusing a legacy patient record if one exists.
+  async function staffCreateBooking(input) {
+    const { name, phone, date, time } = input;
+    const apptId = uid();
+    const legacy = patientByPhone(phone);
+    const patientRef = fbDb.collection("patients").doc(legacy ? legacy.id : patientDocId(phone));
+    const slotRef = fbDb.collection("slots").doc(slotDocId(date, time));
+    const counterRef = fbDb.collection("counters").doc("patient");
+    const apptRef = fbDb.collection("appointments").doc(apptId);
+    let result;
+    await withTimeout(fbDb.runTransaction(async (tx) => {
+      const slot = await tx.get(slotRef);
+      if (slot.exists) throw new Error("That slot was just booked. Please choose another time.");
+      const patientSnap = await tx.get(patientRef);
+      const counterSnap = await tx.get(counterRef);
+      let patient, isNew = false;
+      if (patientSnap.exists) {
+        patient = Object.assign({ id: patientSnap.id }, patientSnap.data());
+      } else if (legacy) {
+        patient = legacy;
+      } else {
+        const counterNext = counterSnap.exists ? counterSnap.data().next : 1;
+        const codeNum = Math.max(counterNext, maxPatientCodeNum() + 1);
+        patient = { id: patientDocId(phone), code: codeFor(codeNum), name: name.trim(), phone: phone10(phone) };
+        tx.set(counterRef, { next: codeNum + 1 });
+        tx.set(patientRef, Object.assign({}, patient, { createdAt: new Date().toISOString() }));
+        isNew = true;
+      }
+      const appt = bookingRecords(input, patient, apptId);
+      tx.set(apptRef, Object.assign({}, appt, { createdAt: new Date().toISOString() }));
+      tx.set(slotRef, { date, time, appointmentId: apptId });
+      result = { patient, appt, isNew };
+    }));
+    if (result.isNew) patients.push(result.patient);
+    appointments.push(result.appt);
+    return result;
+  }
+
+  async function createBooking(input) {
+    const { name, phone, date, time, source } = input;
     if (!slotsFor(date).includes(time)) throw new Error("Clinic is closed at that time. Please pick a slot within clinic hours.");
+    if (isPastSlot(date, time)) throw new Error("That time has already passed. Please choose a later slot.");
+    if (FIREBASE_MODE) {
+      if (source === "booking-link" && !fbAuth.currentUser) return publicCreateBooking(input);
+      return staffCreateBooking(input);
+    }
+    // Demo mode (localStorage)
+    await refresh();
     if (bookedTimes(date).includes(time)) throw new Error("That slot was just booked. Please choose another time.");
     let patient = patientByPhone(phone);
     let isNew = false;
     if (!patient) {
-      patient = await DB.add("patients", { code: nextPatientCode(), name: name.trim(), phone: phone.trim() });
+      patient = await DB.add("patients", { id: patientDocId(phone), code: nextPatientCode(), name: name.trim(), phone: phone10(phone) });
       patients.push(patient); isNew = true;
     }
-    const token = appointments.filter((a) => a.date === date).length + 1;
-    const appt = await DB.add("appointments", {
-      patientId: patient.id, patientCode: patient.code, name: name.trim(), phone: phone.trim(),
-      service, date, time, token, status: "Booked", source: source || "reception",
-      fee: settings.consultationFee ? Number(settings.consultationFee) : "", paid: 0, note: "", followUp: ""
-    });
+    const appt = await DB.add("appointments", bookingRecords(input, patient, uid()));
+    await DB.add("slots", { id: slotDocId(date, time), date, time, appointmentId: appt.id });
     appointments.push(appt);
     return { patient, appt, isNew };
   }
@@ -176,10 +327,10 @@
   const waFollowUp = (a) => "Namaste " + a.name + ", this is " + CLINIC.name + ". Dr. Cooner advised a follow-up visit" + (a.followUp ? " around " + fmtDate(a.followUp) : "") + ". Please reply here or call " + CLINIC.phoneDisplay + " to book your time.";
 
   /* ---------- Slot picker (shared) ---------- */
-  function slotPickerHtml(date, selected) {
+  function slotPickerHtml(date, selected, bookedOverride) {
     const slots = slotsFor(date);
     if (!slots.length) return '<p class="empty">Clinic is closed on this day (Sunday). Please choose another date.</p>';
-    const booked = bookedTimes(date);
+    const booked = bookedOverride || bookedTimes(date);
     return '<div class="slots">' + slots.map((t) => {
       const dis = booked.includes(t) || isPastSlot(date, t);
       return '<button type="button" class="slot' + (dis ? " booked" : "") + (selected === t ? " sel" : "") + '" data-slot="' + t + '"' + (dis ? " disabled" : "") + ">" + fmtTime(t) + "</button>";
@@ -215,7 +366,7 @@
       '<section class="card" style="margin-top:18px"><h2>Choose your appointment</h2>' +
       '<form id="bookForm"><label>Service</label><select name="service">' + serviceOptions() + "</select>" +
       '<label>Date</label><select name="date" id="bookDate">' + dateOptions(selDate, 7) + "</select>" +
-      '<label>Available time</label><div id="bookSlots">' + slotPickerHtml(selDate, "") + "</div>" +
+      '<label>Available time</label><div id="bookSlots">' + skeletonSlots() + '</div>' +
       '<label>Your name</label><input name="name" required autocomplete="name" placeholder="Full name">' +
       '<label>Mobile number</label><input name="phone" required inputmode="tel" autocomplete="tel" placeholder="10-digit mobile number">' +
       '<p class="small muted">Your Patient ID is created from your mobile number — the same number always keeps the same ID and history.</p>' +
@@ -223,9 +374,20 @@
       '<p class="small muted" style="margin-top:14px">Emergency? Please go to the nearest hospital or call 112.</p></section>';
     const form = $("#bookForm");
     bindSlots(form, () => selDate, (t) => { selTime = t; });
+    async function renderBookSlots() {
+      const box = $("#bookSlots"); if (!box) return;
+      box.innerHTML = skeletonSlots();
+      try {
+        const booked = await publicBookedTimes(selDate);
+        if ($("#bookSlots") === box) box.innerHTML = slotPickerHtml(selDate, selTime, booked);
+      } catch (err) {
+        box.innerHTML = '<p class="empty">Could not load available times. Please check your connection and reopen this page.</p>';
+      }
+    }
+    renderBookSlots();
     $("#bookDate").addEventListener("change", (e) => {
       selDate = e.target.value; selTime = "";
-      $("#bookSlots").innerHTML = slotPickerHtml(selDate, "");
+      renderBookSlots();
     });
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -237,7 +399,8 @@
       if (!selTime) return toast("Please choose a time slot.");
       const btn = form.querySelector("button[type=submit]"); btn.disabled = true; btn.textContent = "Booking…";
       try {
-        await refresh();
+        // Public flow must not list patients/appointments (privacy rules
+        // block it); availability + booking use slots/counters only.
         const { patient, appt } = await createBooking({ name, phone, service: fd.get("service"), date: selDate, time: selTime, source: "booking-link" });
         $("#app").innerHTML = '<section class="card" style="max-width:560px;margin:30px auto"><div class="big-tick">✅</div>' +
           "<h2 style='text-align:center'>Appointment Booked!</h2>" +
@@ -247,7 +410,10 @@
           '<div class="row" style="justify-content:center">' + waBtn(CLINIC.phoneIntl, waConfirm(appt), "Confirm on WhatsApp") +
           '<a class="btn secondary" href="#book" onclick="location.reload()">Book Another</a></div>' +
           '<p class="small muted" style="text-align:center;margin-top:12px">Please arrive 10 minutes early. Reception will confirm your Patient ID on WhatsApp.</p></section>';
-      } catch (err) { toast(err.message); btn.disabled = false; btn.textContent = "Book Appointment"; }
+      } catch (err) {
+        toast(err.message); btn.disabled = false; btn.textContent = "Book Appointment";
+        selTime = ""; renderBookSlots();
+      }
     });
   }
 
@@ -274,9 +440,10 @@
       $("#loginForm").addEventListener("submit", async (e) => {
         e.preventDefault();
         const fd = new FormData(e.target);
+        const btn = e.target.querySelector("button"); if (btn) { btn.disabled = true; btn.textContent = "Opening…"; }
         try {
           await withTimeout(fbAuth.signInWithEmailAndPassword(String(fd.get("email")).trim(), String(fd.get("password"))));
-          settings = await DB.settings(); await refresh();
+          settings = await DB.settings(); await refresh(); await syncPublicBookingData();
           const pin = String(fd.get("pin"));
           if (!settings.staffPin) { await DB.saveSettings({ staffPin: pin }); toast("Staff PIN set. Remember it for reception/doctor use."); }
           else if (pin !== settings.staffPin) { await fbAuth.signOut(); return toast("Wrong staff PIN."); }
@@ -328,9 +495,35 @@
     root.addEventListener("click", async (e) => {
       const st = e.target.closest("[data-status]");
       if (st) {
-        await DB.update("appointments", st.dataset.id, { status: st.dataset.status });
-        const a = appointments.find((x) => x.id === st.dataset.id); if (a) a.status = st.dataset.status;
-        toast("Marked " + st.dataset.status + "."); route(); return;
+        const a = appointments.find((x) => x.id === st.dataset.id);
+        const next = st.dataset.status;
+        try {
+          if (a && FIREBASE_MODE && next === "Cancelled" && a.status !== "Cancelled") {
+            const batch = fbDb.batch();
+            batch.update(fbDb.collection("appointments").doc(a.id), { status: next });
+            batch.delete(fbDb.collection("slots").doc(slotDocId(a.date, a.time)));
+            await withTimeout(batch.commit());
+          } else if (a && FIREBASE_MODE && a.status === "Cancelled" && next !== "Cancelled") {
+            const slotRef = fbDb.collection("slots").doc(slotDocId(a.date, a.time));
+            await withTimeout(fbDb.runTransaction(async (tx) => {
+              const slot = await tx.get(slotRef);
+              if (slot.exists && slot.data().appointmentId !== a.id) {
+                throw new Error("That slot is now booked by another patient.");
+              }
+              tx.update(fbDb.collection("appointments").doc(a.id), { status: next });
+              tx.set(slotRef, { date: a.date, time: a.time, appointmentId: a.id });
+            }));
+          } else {
+            await DB.update("appointments", st.dataset.id, { status: next });
+            if (a && !FIREBASE_MODE && next === "Cancelled") await DB.remove("slots", slotDocId(a.date, a.time));
+            if (a && !FIREBASE_MODE && a.status === "Cancelled" && next !== "Cancelled") {
+              await DB.add("slots", { id: slotDocId(a.date, a.time), date: a.date, time: a.time, appointmentId: a.id });
+            }
+          }
+          if (a) a.status = next;
+          toast("Marked " + next + "."); route();
+        } catch (err) { toast(err.message || "Could not update status."); }
+        return;
       }
       const fee = e.target.closest("[data-fee]");
       if (fee) return feeModal(fee.dataset.fee);
@@ -374,6 +567,7 @@
 
   /* ---------- Reception dashboard ---------- */
   function viewReception() {
+    if (dataLoading) { $("#app").innerHTML = "<h1>Reception Dashboard</h1>" + skeletonDashboard(); return; }
     const today = apptsOn(todayStr()), tomorrow = apptsOn(addDays(todayStr(), 1));
     const list = apptsOn(listDate);
     $("#app").innerHTML =
@@ -473,7 +667,7 @@
     if (seed) seed.onclick = async () => { await seedDemo(); toast("Demo patients loaded."); route(); };
     if (clear) clear.onclick = async () => {
       if (!confirm("Delete all demo patients and appointments from this browser?")) return;
-      localStorage.removeItem("cc_patients"); localStorage.removeItem("cc_appointments");
+      localStorage.removeItem("cc_patients"); localStorage.removeItem("cc_appointments"); localStorage.removeItem("cc_slots");
       await refresh(); toast("Demo data cleared."); route();
     };
   }
@@ -505,6 +699,7 @@
       repeat: Math.max(0, list.length - newP), services };
   }
   function viewDoctor() {
+    if (dataLoading) { $("#app").innerHTML = "<h1>Doctor Dashboard</h1>" + skeletonDashboard(); return; }
     const today = apptsOn(todayStr());
     const queue = today.filter((a) => a.status === "Arrived").concat(today.filter((a) => a.status === "Booked"));
     const followDue = appointments.filter((a) => a.followUp && a.followUp <= addDays(todayStr(), 7) && a.status !== "Cancelled")
@@ -541,7 +736,11 @@
   function initKeyboard() {
     const vv = window.visualViewport;
     if (vv) {
-      const on = () => document.body.classList.toggle("kb-open", window.innerHeight - vv.height > 120);
+      const on = () => {
+        const kbH = Math.max(0, window.innerHeight - vv.height);
+        document.body.classList.toggle("kb-open", kbH > 120);
+        document.documentElement.style.setProperty("--kb-h", kbH > 120 ? kbH + "px" : "0px");
+      };
       vv.addEventListener("resize", on); vv.addEventListener("scroll", on);
     }
     document.addEventListener("focusin", (e) => {
@@ -562,8 +761,22 @@
   }
   async function init() {
     initKeyboard();
+    $("#app").innerHTML = skeletonDashboard();
     settings = await DB.settings();
-    try { await refresh(); } catch (e) { /* public booking refreshes again on submit */ }
+    if (!FIREBASE_MODE) {
+      try { await refresh(); } catch (e) {}
+    } else {
+      // Public visitors must not list patients/appointments. Staff data
+      // loads only with a signed-in admin session.
+      fbAuth.onAuthStateChanged(async (user) => {
+        if (user && authed && !location.hash.startsWith("#book")) {
+          try { await refresh(); await syncPublicBookingData(); route(); } catch (e) {}
+        }
+      });
+      if (authed && fbAuth.currentUser) {
+        try { await refresh(); await syncPublicBookingData(); } catch (e) {}
+      }
+    }
     $$("#topNav [data-role]").forEach((b) => b.addEventListener("click", () => {
       role = b.dataset.role; sessionStorage.setItem("cc_role", role); route();
     }));
@@ -580,6 +793,7 @@
 
   // Exposed for logic tests
   window.__clinic = { slotsFor, HOURS, createBooking, nextPatientCode, bookedTimes,
+    publicBookedTimes, patientDocId, slotDocId, tokenFor,
     get patients() { return patients; }, get appointments() { return appointments; },
     setData(p, a) { patients = p; appointments = a; } };
 })();

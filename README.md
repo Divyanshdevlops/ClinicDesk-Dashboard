@@ -35,7 +35,9 @@ Demo mode stores data in the browser's localStorage. Use **Settings → Load Dem
 6. Deploy: `firebase deploy --only hosting` from this folder, or push to GitHub with the auto-deploy workflow (see below).
 7. First staff login: enter email/password and set the 4-digit staff PIN when asked.
 
-Data collections: `patients`, `appointments`, `settings`. Public visitors can only create a booking/patient record from the booking link; reading or changing anything needs the staff login.
+Data collections: `patients`, `appointments`, `slots`, `counters`, `settings`.
+
+Public booking privacy: the booking link never lists patients or appointments. Availability comes from the `slots` collection (date/time/appointment-id only, no patient data), Patient IDs come from `counters/patient` (public may only increment it by 1), and a returning patient is matched by a deterministic patient doc id `p_<10-digit mobile>` (single-doc get only; listing patients stays staff-only — note this means knowing a mobile number reveals that patient's name + Patient ID, nothing else). Booking writes slot + patient (if new) + appointment in one Firestore transaction, so two people cannot take the same slot. Cancelling an appointment deletes its slot; staff bookings create slots too. After publishing updated rules, staff should log in once: the dashboard then syncs the Patient ID counter and backfills slot markers for older bookings.
 
 ## Auto-deploy (GitHub Actions)
 
@@ -49,5 +51,5 @@ Data collections: `patients`, `appointments`, `settings`. Public visitors can on
 ## Notes
 
 - WhatsApp messages are one-tap `wa.me` links (free). Fully automatic sending needs the paid WhatsApp Business API.
-- Slot conflicts are checked in the browser before booking; for very high volume, move the check into a Cloud Function (Blaze plan).
+- Slot conflicts are enforced by the `slots` collection inside the booking transaction (create-only, one doc per date+time), not just checked in the browser.
 - The staff PIN is a convenience gate for the reception/doctor screens; real security is the Firebase admin login + Firestore rules.

@@ -22,9 +22,12 @@
    7. Deploy hosting: firebase deploy --only hosting
       (or push to GitHub with the auto-deploy workflow).
 
-   Collections used: patients, appointments, settings.
-   Public visitors can only CREATE a booking/patient record
-   from the booking link; reading/updating needs staff login.
+   Collections used: patients, appointments, slots, counters,
+   settings. The public booking link reads only slots/counters
+   (no patient data) and creates slot+patient+appointment in one
+   transaction; listing patients/appointments needs staff login.
+   After publishing firestore.rules, log in once as staff so the
+   Patient ID counter syncs and old bookings get slot markers.
    ============================================================ */
 
 const FIREBASE_CONFIG = {

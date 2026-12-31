@@ -370,6 +370,7 @@
       '<label>Your name</label><input name="name" required autocomplete="name" placeholder="Full name">' +
       '<label>Mobile number</label><input name="phone" required inputmode="tel" autocomplete="tel" placeholder="10-digit mobile number">' +
       '<p class="small muted">Your Patient ID is created from your mobile number — the same number always keeps the same ID and history.</p>' +
+      '<p class="small muted">By booking, you agree to our <a href="terms.html">Terms</a> and consent to the clinic using your name and mobile number to confirm your appointment and send WhatsApp updates, as per our <a href="privacy.html">Privacy Policy</a>.</p>' +
       '<button class="btn gold" style="width:100%;justify-content:center" type="submit">Book Appointment</button></form>' +
       '<p class="small muted" style="margin-top:14px">Emergency? Please go to the nearest hospital or call 112.</p></section>';
     const form = $("#bookForm");
